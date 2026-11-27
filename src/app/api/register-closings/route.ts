@@ -98,6 +98,15 @@ async function computeSystemTotals(supabase: ReturnType<typeof createPosAdminCli
     .in('order_id', orderIds);
   if (paymentsError) throw new Error(paymentsError.message);
 
+  // 2026-11-27 修正: 現金かどうかは決済方法の設定 (「現金として扱う」= is_cash) で判定する。
+  // 以前は cash_received_usd が非nullかどうかだけで判定していたため、Cash で会計した後に
+  // 売上レポートで KB Prasac 等へ修正した会計が、現金売上として数えられ続けていた。
+  // 決済方法の設定が1件も無い店舗だけ、従来通り cash_received_usd で判定する。
+  const { data: methodRows } = await supabase.from('payment_methods').select('name, is_cash').eq('store_id', storeId);
+  const cashMethodNames = new Set((methodRows ?? []).filter((m) => m.is_cash).map((m) => m.name as string));
+  const isCashPayment = (p: { method: string; cash_received_usd: number | null }) =>
+    cashMethodNames.size > 0 ? cashMethodNames.has(p.method) : p.cash_received_usd !== null;
+
   let systemCashTotal = 0;
   let salesTotal = 0;
   const byMethod: Record<string, number> = {};
@@ -105,7 +114,7 @@ async function computeSystemTotals(supabase: ReturnType<typeof createPosAdminCli
     const amount = Number(p.amount);
     salesTotal += amount;
     byMethod[p.method as string] = (byMethod[p.method as string] ?? 0) + amount;
-    if (p.cash_received_usd !== null) systemCashTotal += amount;
+    if (isCashPayment(p as { method: string; cash_received_usd: number | null })) systemCashTotal += amount;
   }
   return {
     systemCashTotal,

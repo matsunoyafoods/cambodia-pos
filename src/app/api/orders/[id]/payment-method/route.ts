@@ -43,7 +43,7 @@ export const PATCH = withPosStaff(
 
     const { data: payments, error: paymentsError } = await supabase
       .from('payments')
-      .select('id, method')
+      .select('id, method, amount')
       .eq('order_id', id);
     if (paymentsError) return NextResponse.json({ error: paymentsError.message }, { status: 500 });
     if (!payments || payments.length === 0) {
@@ -62,7 +62,26 @@ export const PATCH = withPosStaff(
       return NextResponse.json({ ok: true, method: newMethod });
     }
 
-    const { error: updateError } = await supabase.from('payments').update({ method: newMethod }).eq('id', payment.id);
+    // 2026-11-27 修正: 以前は method 名だけを書き換えていたため、Cash → KB Prasac のように
+    // 現金からキャッシュレスへ直しても、最初の現金会計で入ったお預かり金額 (cash_received_usd 等) が
+    // 残り、レジ締めの「システム上の現金売上」に現金として数えられ続けていた
+    // (Tom「現金からキャッシュレス決済に変更した場合はそのまま残らないようにしてください」)。
+    // 修正先が「現金として扱う」(is_cash) 決済方法かどうかで、現金フィールドを合わせて更新する。
+    const { data: methodRow } = await supabase
+      .from('payment_methods')
+      .select('is_cash')
+      .eq('store_id', storeId)
+      .eq('name', newMethod)
+      .maybeSingle();
+    const toCash = methodRow?.is_cash === true;
+    const cashFields = toCash
+      ? { cash_received_usd: Number(payment.amount), cash_received_khr: 0, change_usd: 0, change_khr: 0 }
+      : { cash_received_usd: null, cash_received_khr: null, change_usd: null, change_khr: null };
+
+    const { error: updateError } = await supabase
+      .from('payments')
+      .update({ method: newMethod, ...cashFields })
+      .eq('id', payment.id);
     if (updateError) return NextResponse.json({ error: updateError.message }, { status: 500 });
 
     const { error: logError } = await supabase.from('payment_method_edit_log').insert({
