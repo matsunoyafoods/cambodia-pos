@@ -20,6 +20,18 @@ import {
   tg,
   type ReservationRow,
 } from '@/lib/reservation-bot/server';
+import {
+  categoryOptions,
+  confirmDraft,
+  createDraftFromImage,
+  getDraft,
+  rejectDraft,
+  updateDraft,
+  type ExpenseDraft,
+} from '@/lib/reservation-bot/expense-drafts';
+
+// 支払い画面の読み取り (OCR) に数秒かかるため、関数の実行時間を延ばしておく。
+export const maxDuration = 60;
 
 // Telegram予約ボットの受信口 (2026-12-07 追加)。Telegram からの webhook (公開・認証は
 // X-Telegram-Bot-Api-Secret-Token ヘッダーで確認)。1デプロイ=1店舗なので店舗は POS_STORE_ID。
@@ -50,6 +62,9 @@ type TgMessage = {
   from?: TgUser;
   text?: string;
   contact?: { phone_number: string; user_id?: number };
+  photo?: { file_id: string; file_size?: number }[];
+  document?: { file_id: string; mime_type?: string; file_size?: number };
+  reply_to_message?: TgMessage;
 };
 type TgCallback = { id: string; from: TgUser; message?: TgMessage; data?: string };
 type TgUpdate = { message?: TgMessage; callback_query?: TgCallback };
@@ -128,6 +143,24 @@ async function handleMessage(ctx: Ctx, msg: TgMessage) {
   const text = (msg.text ?? '').trim();
 
   if (msg.chat.type !== 'private') {
+    // 経費グループの登録: /link_expense 1234 (2026-12-07 追加)
+    const em = text.match(/^\/link_expense(?:@\S+)?\s+(\S+)/);
+    if (em) {
+      const lang = ctx.config.bot.staffLang;
+      if (ctx.config.bot.expenseLinkCode && em[1] === ctx.config.bot.expenseLinkCode) {
+        await saveReservationConfig(ctx.supabase, ctx.storeId, (c) => ({
+          ...c,
+          bot: { ...c.bot, expenseChatId: chatId, expenseChatTitle: msg.chat.title ?? null, expenseLinkCode: null },
+        }));
+        await send(ctx, chatId, bt(lang, 'exLinkOk'));
+      } else {
+        await send(ctx, chatId, bt(lang, 'exLinkBad'));
+      }
+      return;
+    }
+    if (ctx.config.bot.expenseChatId && chatId === ctx.config.bot.expenseChatId) {
+      return handleExpenseGroupMessage(ctx, msg);
+    }
     // スタッフグループの登録: /link 1234 (または /link@BotName 1234)
     const m = text.match(/^\/link(?:@\S+)?\s+(\S+)/);
     if (m) {
@@ -192,6 +225,12 @@ async function handleCallback(ctx: Ctx, cb: TgCallback) {
   const chat = cb.message?.chat;
   await tg(ctx.token, 'answerCallbackQuery', { callback_query_id: cb.id });
   if (!chat) return;
+
+  // 経費グループの下書きカード (2026-12-07 追加)
+  if (data.startsWith('ex:')) {
+    if (chat.type === 'private' || chat.id !== ctx.config.bot.expenseChatId) return;
+    return handleExpenseCallback(ctx, cb, data);
+  }
 
   // スタッフグループでの承認・お断り
   if (data.startsWith('rv:')) {
@@ -533,4 +572,204 @@ async function staffDecide(ctx: Ctx, cb: TgCallback, status: 'confirmed' | 'decl
     });
   }
   await notifyCustomer(ctx.token, ctx.config, r, status === 'confirmed' ? 'approved' : 'declined');
+}
+
+// ---------------- 経費グループ (2026-12-07 追加) ----------------
+
+type ExpenseEditState = { exEdit?: { draftId: string; field: 'amount' | 'vendor'; cardId: number; askId: number } };
+
+function expenseCardText(lang: Lang, d: ExpenseDraft, head?: string): string {
+  return [
+    head ?? bt(lang, 'exTitle'),
+    '',
+    `${bt(lang, 'exAmount')}: ${d.amount_guess != null ? `$${Number(d.amount_guess).toFixed(2)}` : bt(lang, 'exNotRead')}`,
+    `${bt(lang, 'exVendor')}: ${d.vendor_guess ?? bt(lang, 'exNotRead')}`,
+    `${bt(lang, 'exCategory')}: ${d.category_guess ?? bt(lang, 'exNotSelected')}`,
+    `${bt(lang, 'exDate')}: ${d.date_guess ?? '-'}`,
+  ].join('\n');
+}
+
+function expenseCardKeyboard(lang: Lang, d: ExpenseDraft) {
+  return {
+    inline_keyboard: [
+      [
+        { text: bt(lang, 'exRegister'), callback_data: `ex:ok:${d.id}` },
+        { text: bt(lang, 'exIgnore'), callback_data: `ex:no:${d.id}` },
+      ],
+      [
+        { text: bt(lang, 'exEditAmount'), callback_data: `ex:am:${d.id}` },
+        { text: bt(lang, 'exEditVendor'), callback_data: `ex:vd:${d.id}` },
+      ],
+      [{ text: bt(lang, 'exEditCategory'), callback_data: `ex:ct:${d.id}` }],
+    ],
+  };
+}
+
+async function refreshCard(ctx: Ctx, chatId: number, cardId: number, d: ExpenseDraft) {
+  const lang = ctx.config.bot.staffLang;
+  await tg(ctx.token, 'editMessageText', {
+    chat_id: chatId,
+    message_id: cardId,
+    text: expenseCardText(lang, d),
+    reply_markup: expenseCardKeyboard(lang, d),
+  });
+}
+
+async function downloadTelegramFile(token: string, fileId: string): Promise<string | null> {
+  const file = await tg<{ file_path?: string; file_size?: number }>(token, 'getFile', { file_id: fileId });
+  if (!file.ok || !file.result?.file_path) return null;
+  if ((file.result.file_size ?? 0) > 5 * 1024 * 1024) return null;
+  const res = await fetch(`https://api.telegram.org/file/bot${token}/${file.result.file_path}`);
+  if (!res.ok) return null;
+  return Buffer.from(await res.arrayBuffer()).toString('base64');
+}
+
+async function handleExpenseGroupMessage(ctx: Ctx, msg: TgMessage) {
+  const chatId = msg.chat.id;
+  const lang = ctx.config.bot.staffLang;
+
+  // 金額・支払先の修正: ボットの質問への返信で受け取る
+  if (msg.reply_to_message && msg.text) {
+    const { state } = await loadSession(ctx, chatId);
+    const edit = (state as ExpenseEditState).exEdit;
+    if (!edit || msg.reply_to_message.message_id !== edit.askId) return;
+    const value = msg.text.trim();
+    let updated: ExpenseDraft | null = null;
+    if (edit.field === 'amount') {
+      const amount = Number(value.replace(/[,$\s]/g, ''));
+      if (!Number.isFinite(amount) || amount <= 0) {
+        await tg(ctx.token, 'sendMessage', { chat_id: chatId, text: bt(lang, 'exInvalidAmount'), reply_to_message_id: msg.message_id });
+        return;
+      }
+      updated = await updateDraft(ctx.supabase, ctx.storeId, edit.draftId, { amount_guess: Math.round(amount * 100) / 100 });
+    } else {
+      updated = await updateDraft(ctx.supabase, ctx.storeId, edit.draftId, { vendor_guess: value.slice(0, 160) });
+    }
+    await saveSession(ctx, chatId, lang, {});
+    if (updated) await refreshCard(ctx, chatId, edit.cardId, updated);
+    return;
+  }
+
+  // 支払い画面の写真 (写真、または画像ファイル)
+  const fileId =
+    msg.photo && msg.photo.length > 0
+      ? msg.photo[msg.photo.length - 1].file_id
+      : msg.document && (msg.document.mime_type ?? '').startsWith('image/')
+        ? msg.document.file_id
+        : null;
+  if (!fileId) return;
+
+  const base64 = await downloadTelegramFile(ctx.token, fileId);
+  if (!base64) return;
+  let draft: ExpenseDraft | null;
+  try {
+    draft = await createDraftFromImage(ctx.supabase, ctx.storeId, base64, chatId, msg.message_id);
+  } catch (err) {
+    console.error('[reservation-bot] expense ocr failed', err);
+    await tg(ctx.token, 'sendMessage', { chat_id: chatId, text: bt(lang, 'exOcrFailed'), reply_to_message_id: msg.message_id });
+    return;
+  }
+  // 商品の写真など、支払い画面ではない写真は何も返さない
+  if (!draft) return;
+  await tg(ctx.token, 'sendMessage', {
+    chat_id: chatId,
+    text: expenseCardText(lang, draft),
+    reply_to_message_id: msg.message_id,
+    reply_markup: expenseCardKeyboard(lang, draft),
+  });
+}
+
+async function handleExpenseCallback(ctx: Ctx, cb: TgCallback, data: string) {
+  const msg = cb.message;
+  if (!msg) return;
+  const chatId = msg.chat.id;
+  const lang = ctx.config.bot.staffLang;
+  const who = [cb.from.first_name, cb.from.last_name].filter(Boolean).join(' ') || cb.from.username || 'Telegram';
+  const [, action, id, mode, idx] = data.split(':');
+
+  // 費目の選択肢メッセージから選んだとき: カードは選択肢メッセージの返信元
+  if (action === 'cs') {
+    const draft = await getDraft(ctx.supabase, ctx.storeId, id);
+    if (!draft || draft.status !== 'pending') return send(ctx, chatId, bt(lang, 'exAlreadyDone'));
+    const options = await categoryOptions(ctx.supabase, ctx.storeId, mode === 't' ? 't' : 'a', draft.vendor_guess);
+    const name = options[Number(idx)];
+    if (!name) return send(ctx, chatId, bt(lang, 'exAlreadyDone'));
+    const updated = await updateDraft(ctx.supabase, ctx.storeId, id, { category_guess: name });
+    await tg(ctx.token, 'deleteMessage', { chat_id: chatId, message_id: msg.message_id });
+    const cardId = msg.reply_to_message?.message_id;
+    if (updated && cardId) await refreshCard(ctx, chatId, cardId, updated);
+    return;
+  }
+
+  if (action === 'ct' || action === 'ca') {
+    const draft = await getDraft(ctx.supabase, ctx.storeId, id);
+    if (!draft || draft.status !== 'pending') return send(ctx, chatId, bt(lang, 'exAlreadyDone'));
+    const m: 't' | 'a' = action === 'ct' ? 't' : 'a';
+    let options = await categoryOptions(ctx.supabase, ctx.storeId, m, draft.vendor_guess);
+    let usedMode = m;
+    if (options.length === 0 && m === 't') {
+      options = await categoryOptions(ctx.supabase, ctx.storeId, 'a', draft.vendor_guess);
+      usedMode = 'a';
+    }
+    if (options.length === 0) return send(ctx, chatId, bt(lang, 'exNoCategories'));
+    const rows: { text: string; callback_data: string }[][] = [];
+    const shown = options.slice(0, 60);
+    for (let i = 0; i < shown.length; i += 2) {
+      rows.push(shown.slice(i, i + 2).map((name, k) => ({ text: name, callback_data: `ex:cs:${id}:${usedMode}:${i + k}` })));
+    }
+    if (usedMode === 't') rows.push([{ text: bt(lang, 'exShowAll'), callback_data: `ex:ca:${id}` }]);
+    // 選択肢は「カードへの返信」として出す (選んだあと、どのカードを更新するか分かるように)
+    const cardId = action === 'ct' ? msg.message_id : (msg.reply_to_message?.message_id ?? msg.message_id);
+    if (action === 'ca') await tg(ctx.token, 'deleteMessage', { chat_id: chatId, message_id: msg.message_id });
+    await tg(ctx.token, 'sendMessage', {
+      chat_id: chatId,
+      text: bt(lang, 'exChooseCategory'),
+      reply_to_message_id: cardId,
+      reply_markup: { inline_keyboard: rows },
+    });
+    return;
+  }
+
+  if (action === 'am' || action === 'vd') {
+    const draft = await getDraft(ctx.supabase, ctx.storeId, id);
+    if (!draft || draft.status !== 'pending') return send(ctx, chatId, bt(lang, 'exAlreadyDone'));
+    const ask = await tg<{ message_id: number }>(ctx.token, 'sendMessage', {
+      chat_id: chatId,
+      text: bt(lang, action === 'am' ? 'exAskAmount' : 'exAskVendor'),
+      reply_to_message_id: msg.message_id,
+      reply_markup: { force_reply: true, selective: false },
+    });
+    if (ask.ok && ask.result) {
+      const state: ExpenseEditState = {
+        exEdit: { draftId: id, field: action === 'am' ? 'amount' : 'vendor', cardId: msg.message_id, askId: ask.result.message_id },
+      };
+      await saveSession(ctx, chatId, lang, state as BotState);
+    }
+    return;
+  }
+
+  if (action === 'ok') {
+    const result = await confirmDraft(ctx.supabase, ctx.storeId, id, who);
+    if (!result.ok) {
+      return send(ctx, chatId, bt(lang, result.reason === 'missing' ? 'exNeedFields' : 'exAlreadyDone'));
+    }
+    const fresh = (await getDraft(ctx.supabase, ctx.storeId, id)) ?? result.draft;
+    await tg(ctx.token, 'editMessageText', {
+      chat_id: chatId,
+      message_id: msg.message_id,
+      text: expenseCardText(lang, fresh, bt(lang, 'exRegistered', { name: who })),
+    });
+    return;
+  }
+
+  if (action === 'no') {
+    const draft = await getDraft(ctx.supabase, ctx.storeId, id);
+    const done = await rejectDraft(ctx.supabase, ctx.storeId, id);
+    if (!done || !draft) return send(ctx, chatId, bt(lang, 'exAlreadyDone'));
+    await tg(ctx.token, 'editMessageText', {
+      chat_id: chatId,
+      message_id: msg.message_id,
+      text: expenseCardText(lang, draft, bt(lang, 'exIgnored', { name: who })),
+    });
+  }
 }

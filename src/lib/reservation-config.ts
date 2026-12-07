@@ -41,8 +41,13 @@ export type ReservationBotPublic = {
   staffChatTitle: string | null;
   /** スタッフグループを登録するためのコード (/link 1234) */
   linkCode: string | null;
-  /** スタッフグループへの通知の言語 */
+  /** スタッフグループへの通知の言語 (経費グループのメッセージもこの言語) */
   staffLang: Lang;
+  /** 経費グループ (支払い画面の写真を読み取って経費の下書きにする、2026-12-07 追加) */
+  expenseChatId: number | null;
+  expenseChatTitle: string | null;
+  /** 経費グループを登録するためのコード (/link_expense 1234) */
+  expenseLinkCode: string | null;
 };
 
 export type ReservationConfig = {
@@ -107,6 +112,9 @@ export function resolveReservationConfig(raw: unknown, isDineLinked: boolean): R
     staffChatTitle: typeof b.staffChatTitle === 'string' ? b.staffChatTitle : null,
     linkCode: typeof b.linkCode === 'string' ? b.linkCode : null,
     staffLang: (['ja', 'en', 'km', 'zh', 'ko'] as const).includes(b.staffLang as Lang) ? (b.staffLang as Lang) : 'ja',
+    expenseChatId: typeof b.expenseChatId === 'number' ? b.expenseChatId : null,
+    expenseChatTitle: typeof b.expenseChatTitle === 'string' ? b.expenseChatTitle : null,
+    expenseLinkCode: typeof b.expenseLinkCode === 'string' ? b.expenseLinkCode : null,
   };
 
   return { types, schedule, bot };

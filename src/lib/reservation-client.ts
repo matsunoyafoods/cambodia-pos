@@ -124,5 +124,15 @@ export function disconnectReservationBot(): Promise<ReservationConfigResponse> {
 }
 
 export function renewStaffLinkCode(): Promise<ReservationConfigResponse> {
-  return request('/api/reservation-bot', { method: 'PATCH' });
+  return request('/api/reservation-bot', { method: 'PATCH', body: JSON.stringify({ action: 'staffCode' }) });
+}
+
+/** 経費グループの登録コードを発行 (2026-12-07 追加) */
+export function renewExpenseLinkCode(): Promise<ReservationConfigResponse> {
+  return request('/api/reservation-bot', { method: 'PATCH', body: JSON.stringify({ action: 'expenseCode' }) });
+}
+
+/** ボットの表示名・説明文を変更 (Telegram の setMyName / setMyDescription) */
+export function updateBotProfile(name: string, description: string): Promise<ReservationConfigResponse> {
+  return request('/api/reservation-bot', { method: 'PATCH', body: JSON.stringify({ action: 'profile', name, description }) });
 }

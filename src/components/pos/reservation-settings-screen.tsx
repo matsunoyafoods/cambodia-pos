@@ -6,9 +6,11 @@ import {
   connectReservationBot,
   disconnectReservationBot,
   getReservationConfig,
+  renewExpenseLinkCode,
   renewStaffLinkCode,
   ReservationApiError,
   saveReservationConfig,
+  updateBotProfile,
 } from '@/lib/reservation-client';
 import {
   isLegacyTypeKey,
@@ -51,6 +53,9 @@ function Inner() {
   const [token, setToken] = useState('');
   const [botBusy, setBotBusy] = useState(false);
   const [botError, setBotError] = useState<string | null>(null);
+  const [profileName, setProfileName] = useState('');
+  const [profileDesc, setProfileDesc] = useState('');
+  const [profileSaved, setProfileSaved] = useState(false);
 
   function apply(c: ReservationConfig, connected: boolean) {
     setConfig(c);
@@ -131,6 +136,34 @@ function Inner() {
     setBotError(null);
     try {
       const res = await disconnectReservationBot();
+      apply(res.config, res.botConnected);
+    } catch (err) {
+      setBotError(err instanceof ReservationApiError ? err.message : t('rsv.botError'));
+    } finally {
+      setBotBusy(false);
+    }
+  }
+
+  async function saveProfile() {
+    setBotBusy(true);
+    setBotError(null);
+    setProfileSaved(false);
+    try {
+      const res = await updateBotProfile(profileName.trim(), profileDesc.trim());
+      apply(res.config, res.botConnected);
+      setProfileSaved(true);
+    } catch (err) {
+      setBotError(err instanceof ReservationApiError ? err.message : t('rsv.botError'));
+    } finally {
+      setBotBusy(false);
+    }
+  }
+
+  async function renewExpenseCode() {
+    setBotBusy(true);
+    setBotError(null);
+    try {
+      const res = await renewExpenseLinkCode();
       apply(res.config, res.botConnected);
     } catch (err) {
       setBotError(err instanceof ReservationApiError ? err.message : t('rsv.botError'));
@@ -329,6 +362,33 @@ function Inner() {
                     </div>
                     <div className="text-[12px] leading-relaxed text-muted-foreground">{t('rsv.shareHelp', { link: `https://t.me/${config.bot.username}` })}</div>
                     {canManage && (
+                      <div className="flex flex-col gap-2 rounded-lg border border-border p-3">
+                        <div className="text-[12.5px] font-semibold">{t('rsv.profileTitle')}</div>
+                        <label className="flex flex-col gap-1 text-[12px] text-muted-foreground">
+                          {t('rsv.profileName')}
+                          <input value={profileName} onChange={(e) => { setProfileName(e.target.value); setProfileSaved(false); }} maxLength={64} className={input} />
+                        </label>
+                        <label className="flex flex-col gap-1 text-[12px] text-muted-foreground">
+                          {t('rsv.profileDesc')}
+                          <textarea
+                            value={profileDesc}
+                            onChange={(e) => { setProfileDesc(e.target.value); setProfileSaved(false); }}
+                            placeholder={t('rsv.profileDescPlaceholder')}
+                            maxLength={500}
+                            rows={2}
+                            className="rounded-lg border border-border bg-background px-3 py-2 text-[13px]"
+                          />
+                        </label>
+                        <button
+                          onClick={saveProfile}
+                          disabled={botBusy || !profileName.trim()}
+                          className="h-10 w-fit rounded-lg border border-border px-4 text-[12.5px] font-semibold disabled:opacity-60"
+                        >
+                          {profileSaved ? t('rsv.profileSaved') : t('rsv.profileSave')}
+                        </button>
+                      </div>
+                    )}
+                    {canManage && (
                       <button onClick={disconnect} disabled={botBusy} className="h-10 w-fit rounded-lg border border-destructive/60 px-4 text-[12.5px] font-semibold text-destructive disabled:opacity-60">
                         {t('rsv.disconnect')}
                       </button>
@@ -386,6 +446,29 @@ function Inner() {
                       ))}
                     </select>
                   </label>
+                </section>
+              )}
+
+              {botConnected && (
+                <section className={card}>
+                  <div className="text-[14px] font-bold">{t('rsv.expenseTitle')}</div>
+                  {config.bot.expenseChatId ? (
+                    <div className="text-[13px]">{t('rsv.expenseLinked', { title: config.bot.expenseChatTitle ?? String(config.bot.expenseChatId) })}</div>
+                  ) : (
+                    <div className="text-[12px] leading-relaxed text-muted-foreground">{t('rsv.expenseNone')}</div>
+                  )}
+                  {config.bot.expenseLinkCode && (
+                    <div className="flex flex-col gap-1.5 rounded-lg bg-secondary/50 p-3">
+                      <div className="whitespace-pre-line text-[12px] leading-relaxed">{t('rsv.expenseHelp', { username: config.bot.username ?? '' })}</div>
+                      <div className="font-mono text-[18px] font-bold">/link_expense {config.bot.expenseLinkCode}</div>
+                    </div>
+                  )}
+                  <div className="text-[11.5px] leading-relaxed text-muted-foreground">{t('rsv.expenseAdminNote')}</div>
+                  {canManage && (
+                    <button onClick={renewExpenseCode} disabled={botBusy} className="h-10 w-fit rounded-lg border border-border px-4 text-[12.5px] font-semibold disabled:opacity-60">
+                      {config.bot.expenseChatId ? t('rsv.changeExpenseGroup') : t('rsv.newExpenseCode')}
+                    </button>
+                  )}
                 </section>
               )}
             </div>
