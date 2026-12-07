@@ -16,6 +16,7 @@ import { LanguageProvider, useLanguage, STAFF_LANGUAGE_STORAGE_KEY } from './lan
 // 挙動を一切変えない。multi-tenant-productization-spec.md 参照)。
 const PATH_FEATURE_MAP: Record<string, FeatureKey> = {
   '/pos/reservations': 'reservations',
+  '/pos/reservations/settings': 'reservations',
   '/pos/handy': 'handy',
   '/pos/kitchen': 'kitchen',
   '/pos/drinks': 'drinks',

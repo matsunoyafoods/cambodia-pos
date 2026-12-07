@@ -1,3 +1,5 @@
+import type { ReservationConfig } from './reservation-config';
+
 /**
  * 予約受付機能の API クライアント (設定画面などと同じ、同一オリジン・cookie 認証)。
  */
@@ -12,8 +14,10 @@ export class ReservationApiError extends Error {
   }
 }
 
-export type ReservationType = 'normal' | 'tenderloin_block' | 'birthday_room' | 'group';
-export type ReservationStatus = 'confirmed' | 'cancelled';
+/** 従来の4種類 (normal 等) と、店舗が設定画面で追加した種類のキー (2026-12-07 から自由なキー) */
+export type ReservationType = string;
+/** pending = Telegram予約の承認待ち、declined = お断り (2026-12-07 追加) */
+export type ReservationStatus = 'pending' | 'confirmed' | 'declined' | 'cancelled';
 
 export type ReservationRecord = {
   id: string;
@@ -29,7 +33,9 @@ export type ReservationRecord = {
   createdByName: string | null;
   createdAt: string;
   /** 'pos' = POSで直接受け付けた電話予約。'app' = matsunoya-dineアプリ予約 (読み取り専用でマージ表示、2026-08-31 追加) */
-  source: 'pos' | 'app';
+  source: 'pos' | 'app' | 'telegram';
+  /** 承認・お断りしたスタッフ (Telegram予約のみ、2026-12-07 追加) */
+  decidedByName?: string | null;
   /** 割り当てられた卓コード (2026-09-02 追加)。未割当は [] */
   tableCodes: string[];
 };
@@ -86,4 +92,37 @@ export function assignReservationTables(id: string, tableCodes: string[]): Promi
     method: 'PATCH',
     body: JSON.stringify({ tableCodes }),
   });
+}
+
+// ---- Telegram予約ボット・店舗ごとの予約設定 (2026-12-07 追加) ----
+
+/** Telegram予約の承認 (confirmed) / お断り (declined)。お客様へはボットから自動で知らせる */
+export function decideReservation(id: string, status: 'confirmed' | 'declined'): Promise<ReservationRecord> {
+  return request(`/api/reservations/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+}
+
+export type ReservationConfigResponse = { config: ReservationConfig; botConnected: boolean };
+
+export function getReservationConfig(): Promise<ReservationConfigResponse> {
+  return request('/api/reservation-config');
+}
+
+export function saveReservationConfig(input: {
+  types: ReservationConfig['types'];
+  schedule: ReservationConfig['schedule'];
+  staffLang: ReservationConfig['bot']['staffLang'];
+}): Promise<{ config: ReservationConfig }> {
+  return request('/api/reservation-config', { method: 'PUT', body: JSON.stringify(input) });
+}
+
+export function connectReservationBot(token: string): Promise<ReservationConfigResponse> {
+  return request('/api/reservation-bot', { method: 'POST', body: JSON.stringify({ token }) });
+}
+
+export function disconnectReservationBot(): Promise<ReservationConfigResponse> {
+  return request('/api/reservation-bot', { method: 'DELETE' });
+}
+
+export function renewStaffLinkCode(): Promise<ReservationConfigResponse> {
+  return request('/api/reservation-bot', { method: 'PATCH' });
 }

@@ -6,26 +6,36 @@ import {
   assignReservationTables,
   cancelReservation,
   createReservation,
+  decideReservation,
+  getReservationConfig,
   getReservations,
   ReservationApiError,
   type ReservationRecord,
   type ReservationType,
 } from '@/lib/reservation-client';
+import { isLegacyTypeKey, type ReservationTypeConfig } from '@/lib/reservation-config';
+import { useStaff } from './staff-context';
 import { listTableLayout } from '@/lib/table-layout-client';
 import { DEMO_TABLES } from '@/lib/demo-data';
 import { LanguageProvider, useLanguage, STAFF_LANGUAGE_STORAGE_KEY } from './language-context';
 
 type TFunc = ReturnType<typeof useLanguage>['t'];
+type LangCode = ReturnType<typeof useLanguage>['lang'];
 
-function typeLabel(type: ReservationType, t: TFunc): string {
-  return t(`reservation.typeLabel.${type}`);
+// 予約種類の表示名 (2026-12-07: 店舗ごとに種類を作れるようにした)。店舗が付けた名前・翻訳 →
+// 従来の4種類の既定名 → キーの順で使う。
+function typeLabel(type: ReservationType, t: TFunc, types: ReservationTypeConfig[] = [], lang: LangCode = 'ja'): string {
+  const conf = types.find((x) => x.key === type);
+  if (conf) {
+    if (lang !== 'ja' && conf.translations?.[lang]) return conf.translations[lang] as string;
+    if (conf.name) return conf.name;
+  }
+  return isLegacyTypeKey(type) ? t(`reservation.typeLabel.${type}`) : type;
 }
 
 function typeDesc(type: ReservationType, t: TFunc): string {
-  return t(`reservation.typeDesc.${type}`);
+  return isLegacyTypeKey(type) ? t(`reservation.typeDesc.${type}`) : '';
 }
-
-const RESERVATION_TYPES: ReservationType[] = ['normal', 'tenderloin_block', 'birthday_room', 'group'];
 
 type StepField =
   | { kind: 'text'; key: string; placeholder?: string; required?: boolean }
@@ -186,10 +196,25 @@ export function ReservationScreen() {
 }
 
 function ReservationScreenInner() {
-  const { t } = useLanguage();
+  const { t, lang } = useLanguage();
   const router = useRouter();
+  const me = useStaff();
+  const canManage = me.role === 'owner' || me.role === 'manager';
+  // 店舗の予約種類 (設定画面「予約の設定」で編集)。読み込めない間は従来の4種類で表示する。
+  const [typeConfigs, setTypeConfigs] = useState<ReservationTypeConfig[]>([]);
+  const [deciding, setDeciding] = useState<string | null>(null);
+  const [decideError, setDecideError] = useState<string | null>(null);
+  useEffect(() => {
+    getReservationConfig()
+      .then(({ config }) => setTypeConfigs(config.types))
+      .catch(() => setTypeConfigs([]));
+  }, []);
+  const reservationTypes: ReservationType[] =
+    typeConfigs.length > 0 ? typeConfigs.map((x) => x.key) : ['normal', 'tenderloin_block', 'birthday_room', 'group'];
+  const label = (type: ReservationType) => typeLabel(type, t, typeConfigs, lang);
   const [mode, setMode] = useState<'list' | 'wizard' | 'done'>('list');
   const [reservations, setReservations] = useState<ReservationRecord[]>([]);
+  const pendingCount = reservations.filter((r) => r.status === 'pending').length;
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
 
@@ -302,6 +327,20 @@ function ReservationScreenInner() {
     }
   }
 
+  // Telegram予約の承認・お断り (2026-12-07 追加)。お客様へはサーバーがボットから知らせる。
+  async function handleDecide(id: string, status: 'confirmed' | 'declined') {
+    setDeciding(id);
+    setDecideError(null);
+    try {
+      await decideReservation(id, status);
+      loadList();
+    } catch (err) {
+      setDecideError(err instanceof ReservationApiError ? err.message : t('reservation.decideError'));
+    } finally {
+      setDeciding(null);
+    }
+  }
+
   async function handleCancel(id: string) {
     try {
       await cancelReservation(id);
@@ -353,12 +392,22 @@ function ReservationScreenInner() {
           </div>
         </div>
         {mode === 'list' && (
-          <button
-            onClick={startNew}
-            className="h-10 rounded-lg bg-primary px-4.5 text-[13.5px] font-bold text-primary-foreground"
-          >
-            {t('reservation.newButton')}
-          </button>
+          <div className="flex items-center gap-2">
+            {canManage && (
+              <button
+                onClick={() => router.push('/pos/reservations/settings')}
+                className="h-10 rounded-lg border border-border bg-card px-4 text-[13px] font-semibold"
+              >
+                {t('reservation.settingsButton')}
+              </button>
+            )}
+            <button
+              onClick={startNew}
+              className="h-10 rounded-lg bg-primary px-4.5 text-[13.5px] font-bold text-primary-foreground"
+            >
+              {t('reservation.newButton')}
+            </button>
+          </div>
         )}
       </div>
 
@@ -367,6 +416,12 @@ function ReservationScreenInner() {
           <div className="flex flex-col gap-3">
             {listLoading && <div className="text-sm text-muted-foreground">{t('common.loadingEllipsis')}</div>}
             {listError && <div className="text-sm text-destructive">{listError}</div>}
+            {pendingCount > 0 && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-[13px] font-semibold text-amber-900">
+                {t('reservation.pendingBanner', { count: pendingCount })}
+              </div>
+            )}
+            {decideError && <div className="text-sm text-destructive">{decideError}</div>}
             {!listLoading && !listError && reservations.length === 0 && (
               <div className="rounded-xl border border-border p-5 text-center text-sm text-muted-foreground">
                 {t('reservation.emptyList')}
@@ -377,18 +432,37 @@ function ReservationScreenInner() {
                 key={r.id}
                 className={
                   'flex flex-col gap-3 rounded-xl border p-4 ' +
-                  (r.status === 'cancelled' ? 'border-border bg-secondary/40 opacity-60' : 'border-border bg-card')
+                  (r.status === 'cancelled' || r.status === 'declined'
+                    ? 'border-border bg-secondary/40 opacity-60'
+                    : r.status === 'pending'
+                      ? 'border-amber-300 bg-amber-50/60'
+                      : 'border-border bg-card')
                 }
               >
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="rounded-full bg-secondary px-2 py-0.5 text-[10.5px] font-semibold">
-                        {typeLabel(r.reservationType, t)}
+                        {label(r.reservationType)}
                       </span>
                       {r.source === 'app' && (
                         <span className="rounded-full bg-brand/10 px-2 py-0.5 text-[10.5px] font-semibold text-brand">
                           {t('reservation.appReservationBadge')}
+                        </span>
+                      )}
+                      {r.source === 'telegram' && (
+                        <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10.5px] font-semibold text-sky-800">
+                          Telegram
+                        </span>
+                      )}
+                      {r.status === 'pending' && (
+                        <span className="rounded-full bg-amber-200 px-2 py-0.5 text-[10.5px] font-bold text-amber-900">
+                          {t('reservation.pendingBadge')}
+                        </span>
+                      )}
+                      {r.status === 'declined' && (
+                        <span className="rounded-full bg-secondary px-2 py-0.5 text-[10.5px] font-semibold text-muted-foreground">
+                          {t('reservation.declinedBadge')}
                         </span>
                       )}
                       {r.status === 'cancelled' && (
@@ -413,10 +487,29 @@ function ReservationScreenInner() {
                     <div className="mt-0.5 text-[11.5px] text-muted-foreground">
                       {r.phone ? t('reservation.phonePrefix', { phone: r.phone }) : ''}
                       {t('reservation.receivedByLabel', { name: r.createdByName ?? '-' })}
+                      {r.decidedByName ? t('reservation.decidedBySuffix', { name: r.decidedByName }) : ''}
                       {r.notes ? t('reservation.notesSuffix', { notes: r.notes }) : ''}
                     </div>
                   </div>
                   <div className="flex flex-shrink-0 gap-2">
+                    {r.status === 'pending' && (
+                      <>
+                        <button
+                          onClick={() => handleDecide(r.id, 'confirmed')}
+                          disabled={deciding === r.id}
+                          className="h-9 rounded-lg bg-primary px-4 text-[12px] font-bold text-primary-foreground disabled:opacity-60"
+                        >
+                          {t('reservation.approveButton')}
+                        </button>
+                        <button
+                          onClick={() => handleDecide(r.id, 'declined')}
+                          disabled={deciding === r.id}
+                          className="h-9 rounded-lg border border-border bg-card px-3.5 text-[12px] font-semibold disabled:opacity-60"
+                        >
+                          {t('reservation.declineButton')}
+                        </button>
+                      </>
+                    )}
                     {r.status === 'confirmed' && (
                       <button
                         onClick={() => (editingTablesId === r.id ? setEditingTablesId(null) : openTableEditor(r))}
@@ -425,7 +518,7 @@ function ReservationScreenInner() {
                         {r.tableCodes.length > 0 ? t('reservation.changeTablesButton') : t('reservation.setTablesButton')}
                       </button>
                     )}
-                    {r.status === 'confirmed' && r.source === 'pos' && (
+                    {r.status === 'confirmed' && (r.source === 'pos' || r.source === 'telegram') && (
                       <button
                         onClick={() => handleCancel(r.id)}
                         className="h-9 rounded-lg border border-destructive px-3.5 text-[12px] font-semibold text-destructive"
@@ -484,14 +577,14 @@ function ReservationScreenInner() {
           <div className="mx-auto flex max-w-[640px] flex-col gap-3">
             <div className="text-[11.5px] font-semibold text-muted-foreground">{t('reservation.basicInfoDoneNote')}</div>
             <div className="text-[15px] font-bold">{t('reservation.chooseTypeQuestion')}</div>
-            {RESERVATION_TYPES.map((rt) => (
+            {reservationTypes.map((rt) => (
               <button
                 key={rt}
                 onClick={() => chooseType(rt)}
                 className="rounded-xl border border-border bg-card p-4 text-left hover:border-primary"
               >
-                <div className="text-[14px] font-bold">{typeLabel(rt, t)}</div>
-                <div className="mt-0.5 text-[12px] text-muted-foreground">{typeDesc(rt, t)}</div>
+                <div className="text-[14px] font-bold">{label(rt)}</div>
+                {typeDesc(rt, t) && <div className="mt-0.5 text-[12px] text-muted-foreground">{typeDesc(rt, t)}</div>}
               </button>
             ))}
             <div className="mt-1 flex justify-start">
@@ -508,7 +601,7 @@ function ReservationScreenInner() {
         {mode === 'wizard' && step && step.field.kind !== 'type-select' && (
           <div className="mx-auto flex max-w-[560px] flex-col gap-4">
             <div className="text-[11.5px] font-semibold text-muted-foreground">
-              {type ? typeLabel(type, t) : t('reservation.basicInfoHearing')} ・ {stepIndex + 1} / {steps.length + 1}
+              {type ? label(type) : t('reservation.basicInfoHearing')} ・ {stepIndex + 1} / {steps.length + 1}
             </div>
             <div className="rounded-xl border border-primary/30 bg-primary/5 p-4">
               <div className="text-[11px] font-semibold text-primary">{t('reservation.scriptLabel')}</div>
@@ -555,7 +648,7 @@ function ReservationScreenInner() {
               </div>
             </div>
             <div className="rounded-xl border border-border p-4 text-[12.5px] leading-relaxed">
-              <div className="font-bold">{type ? typeLabel(type, t) : '-'}</div>
+              <div className="font-bold">{type ? label(type) : '-'}</div>
               <div className="mt-2 grid grid-cols-2 gap-y-1.5">
                 <div className="text-muted-foreground">{t('reservation.nameLabel')}</div>
                 <div>{answers.customerName || '-'}</div>

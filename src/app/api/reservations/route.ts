@@ -26,6 +26,8 @@ type PosRow = {
   status: string;
   created_by_name: string | null;
   created_at: string;
+  source?: string;
+  decided_by_name?: string | null;
 };
 
 type ApiReservation = {
@@ -38,11 +40,14 @@ type ApiReservation = {
   reservationTime: string | null;
   details: Record<string, string>;
   notes: string | null;
-  status: 'confirmed' | 'cancelled';
+  status: 'pending' | 'confirmed' | 'declined' | 'cancelled';
   createdByName: string | null;
   createdAt: string;
-  /** 'pos' = POSで直接受け付けた電話予約 (編集・キャンセル可能)。'app' = アプリ予約 (表示のみ、読み取り専用) */
-  source: 'pos' | 'app';
+  /** 'pos' = POSで直接受け付けた電話予約 (編集・キャンセル可能)。'app' = アプリ予約 (表示のみ、読み取り専用)。
+   *  'telegram' = 店舗のTelegram予約ボット経由 (2026-12-07 追加、承認待ちで入る) */
+  source: 'pos' | 'app' | 'telegram';
+  /** 承認・お断りしたスタッフ (Telegram予約のみ) */
+  decidedByName?: string | null;
   /** 割り当てられた卓コード (2026-09-02 追加、pos.reservation_table_assignments 由来)。未割当は [] */
   tableCodes: string[];
 };
@@ -58,10 +63,11 @@ function toApiFromPos(row: PosRow): ApiReservation {
     reservationTime: row.reservation_time,
     details: row.details ?? {},
     notes: row.notes,
-    status: row.status as 'confirmed' | 'cancelled',
+    status: row.status as ApiReservation['status'],
     createdByName: row.created_by_name,
     createdAt: row.created_at,
-    source: 'pos',
+    source: row.source === 'telegram' ? 'telegram' : 'pos',
+    decidedByName: row.decided_by_name ?? null,
     tableCodes: [],
   };
 }
@@ -164,7 +170,7 @@ export const GET = withPosStaff('part_time', async () => {
   const { data, error } = await supabase
     .from('reservations')
     .select(
-      'id, reservation_type, customer_name, phone, party_size, reservation_date, reservation_time, details, notes, status, created_by_name, created_at',
+      'id, reservation_type, customer_name, phone, party_size, reservation_date, reservation_time, details, notes, status, created_by_name, created_at, source, decided_by_name',
     )
     .eq('store_id', storeId)
     .order('reservation_date')
@@ -188,7 +194,8 @@ export const GET = withPosStaff('part_time', async () => {
 });
 
 const createSchema = z.object({
-  reservationType: z.enum(['normal', 'tenderloin_block', 'birthday_room', 'group']),
+  // 2026-12-07: 店舗ごとに予約種類を作れるようにしたため、固定の4種類から自由なキーに変更
+  reservationType: z.string().regex(/^[a-z0-9_]{1,40}$/),
   customerName: z.string().trim().min(1).max(100),
   phone: z.string().trim().max(30).optional(),
   partySize: z.number().int().positive().max(500).optional(),
@@ -225,7 +232,7 @@ export const POST = withPosStaff('part_time', async (session, req) => {
       created_by_name: session.displayName,
     })
     .select(
-      'id, reservation_type, customer_name, phone, party_size, reservation_date, reservation_time, details, notes, status, created_by_name, created_at',
+      'id, reservation_type, customer_name, phone, party_size, reservation_date, reservation_time, details, notes, status, created_by_name, created_at, source, decided_by_name',
     )
     .single();
 
