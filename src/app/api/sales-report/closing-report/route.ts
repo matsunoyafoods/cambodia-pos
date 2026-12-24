@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { z } from 'zod';
 import { createPosAdminClient, getPosStoreId } from '@/lib/supabase/admin';
 import { withPosStaff } from '@/lib/pos-auth';
 
@@ -21,6 +22,10 @@ import { withPosStaff } from '@/lib/pos-auth';
 // 前月繰越 (carryForward): 現金残高の起点 (settings.cashBalanceBaseline、追記10) より後の月だけ
 // 起点 + 起点翌日〜前月末の Σ(netCash − deposit) で自動計算する。起点以前の月は null を返し、
 // 画面で手入力する (起点より前は現金記録が不完全な期間があるため自動計算しない)。
+// 手入力した前月繰越は settings.closingCarryForward[YYYY-MM] に保存できる (2026-12-25 追加。
+// 税理士「10月末 $320.51 が11月の最初 $0 になっている」への対応。毎回入力し直さなくてよいように)。
+// 自動計算できる月は自動計算の値を優先する。
+// depositAccounts: その日の納金の入金先口座 (2026-12-25 追加、税理士「どこの通帳へ入れたか」への対応)。
 
 const PHNOM_PENH_TZ = 'Asia/Phnom_Penh';
 
@@ -49,6 +54,7 @@ type DayAgg = {
   unknown: number;
   netCash: number;
   deposit: number;
+  depositAccounts: string[];
 };
 
 // [fromDate, toDate] (両端含む、プノンペン日付) の日別集計。
@@ -65,7 +71,7 @@ async function aggregateDays(supabase: Supabase, storeId: string, fromDate: stri
       .gte('date', fromDate)
       .lte('date', toDate)
       .order('confirmed_at'),
-    supabase.from('cash_deposits').select('date, amount_usd').eq('store_id', storeId).gte('date', fromDate).lte('date', toDate),
+    supabase.from('cash_deposits').select('date, amount_usd, bank_account').eq('store_id', storeId).gte('date', fromDate).lte('date', toDate),
   ]);
   for (const r of [ordersRes, closingsRes, depositsRes]) {
     if (r.error) throw new Error(r.error.message);
@@ -75,7 +81,7 @@ async function aggregateDays(supabase: Supabase, storeId: string, fromDate: stri
   const get = (date: string): DayAgg => {
     let d = days.get(date);
     if (!d) {
-      d = { date, hasClosing: false, open: null, final: null, byMethod: {}, cash: 0, total: 0, unknown: 0, netCash: 0, deposit: 0 };
+      d = { date, hasClosing: false, open: null, final: null, byMethod: {}, cash: 0, total: 0, unknown: 0, netCash: 0, deposit: 0, depositAccounts: [] };
       days.set(date, d);
     }
     return d;
@@ -119,9 +125,11 @@ async function aggregateDays(supabase: Supabase, storeId: string, fromDate: stri
     d.final = round2((d.final ?? 0) + Number(c.counted_total_usd) - float);
     d.unknown = round2(d.unknown + Number(c.difference_usd));
   }
-  for (const dep of (depositsRes.data as { date: string; amount_usd: number }[] | null) ?? []) {
+  for (const dep of (depositsRes.data as { date: string; amount_usd: number; bank_account: string | null }[] | null) ?? []) {
     const d = get(dep.date);
     d.deposit = round2(d.deposit + Number(dep.amount_usd));
+    const account = dep.bank_account?.trim() || '?';
+    if (!d.depositAccounts.includes(account)) d.depositAccounts.push(account);
   }
   for (const d of days.values()) {
     d.netCash = round2(d.cash + d.unknown);
@@ -149,6 +157,7 @@ export const GET = withPosStaff('manager', async (_session, req) => {
   const settings = (storeRes.data?.settings ?? {}) as {
     khrRate?: number;
     cashBalanceBaseline?: { asOfDate?: string; amountUsd?: number };
+    closingCarryForward?: Record<string, unknown>;
   };
   const khrRate = typeof settings.khrRate === 'number' ? settings.khrRate : 4100;
   const rawBaseline = settings.cashBalanceBaseline;
@@ -180,6 +189,12 @@ export const GET = withPosStaff('manager', async (_session, req) => {
       }
       carryForward = round2(carryForward);
     }
+    let carryForwardSource: 'auto' | 'saved' | null = carryForward === null ? null : 'auto';
+    const savedCarry = settings.closingCarryForward?.[month];
+    if (carryForward === null && typeof savedCarry === 'number' && Number.isFinite(savedCarry)) {
+      carryForward = round2(savedCarry);
+      carryForwardSource = 'saved';
+    }
 
     // 列: 現金 → 有効な決済方法 (設定の並び順) → 月内に使われたその他の決済方法名 (削除済み等)
     const nonCashMethods: string[] = methodRows.filter((r) => !r.is_cash && r.enabled).map((r) => r.name);
@@ -204,6 +219,7 @@ export const GET = withPosStaff('manager', async (_session, req) => {
           unknown: 0,
           netCash: 0,
           deposit: 0,
+          depositAccounts: [],
         },
       );
     }
@@ -215,10 +231,44 @@ export const GET = withPosStaff('manager', async (_session, req) => {
       methods: nonCashMethods,
       days,
       carryForward,
+      carryForwardSource,
       // 起点の日が月内にある場合、その日の終わりで納金袋残高を起点の額に合わせ直す (画面側で処理)。
       baseline: baseline && baseline.asOfDate >= monthStart && baseline.asOfDate <= monthEnd ? baseline : null,
     });
   } catch (err) {
     return NextResponse.json({ error: err instanceof Error ? err.message : 'failed' }, { status: 500 });
   }
+}, { deny: ['sub_manager'] });
+
+const putSchema = z.object({
+  month: z.string().regex(/^\d{4}-\d{2}$/),
+  carryForward: z.number().finite().nullable(),
+});
+
+// PUT /api/sales-report/closing-report  { month, carryForward }  (owner/manager)
+// 自動計算できない月の前月繰越を保存する (null で削除)。
+export const PUT = withPosStaff('manager', async (_session, req) => {
+  const json = await req.json().catch(() => null);
+  const parsed = putSchema.safeParse(json);
+  if (!parsed.success) {
+    return NextResponse.json({ error: 'invalid_request', details: parsed.error.flatten() }, { status: 400 });
+  }
+  const supabase = createPosAdminClient();
+  const storeId = getPosStoreId();
+  const { data: existing, error: readError } = await supabase.from('stores').select('settings').eq('id', storeId).maybeSingle();
+  if (readError) return NextResponse.json({ error: readError.message }, { status: 500 });
+
+  const current = (existing?.settings && typeof existing.settings === 'object' ? existing.settings : {}) as Record<string, unknown>;
+  const map = {
+    ...((current.closingCarryForward && typeof current.closingCarryForward === 'object' ? current.closingCarryForward : {}) as Record<string, number>),
+  };
+  if (parsed.data.carryForward === null) delete map[parsed.data.month];
+  else map[parsed.data.month] = round2(parsed.data.carryForward);
+
+  const { error } = await supabase
+    .from('stores')
+    .update({ settings: { ...current, closingCarryForward: map }, updated_at: new Date().toISOString() })
+    .eq('id', storeId);
+  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  return NextResponse.json({ ok: true, carryForward: parsed.data.carryForward });
 }, { deny: ['sub_manager'] });

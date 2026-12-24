@@ -56,6 +56,8 @@ export type CashDepositRecord = {
   date: string;
   amountUsd: number;
   note: string | null;
+  /** 入金先の口座の呼び名 (2026-12-25 追加)。それ以前の記録は null。 */
+  bankAccount: string | null;
   createdByName: string | null;
   createdAt: string;
 };
@@ -68,7 +70,7 @@ export function listCashDeposits(filter?: { from?: string; to?: string }): Promi
   return request<{ deposits: CashDepositRecord[] }>(`/api/cash-deposits${qs ? `?${qs}` : ''}`).then((r) => r.deposits);
 }
 
-export async function createCashDeposit(input: { date: string; amountUsd: number; note?: string }): Promise<CashDepositRecord> {
+export async function createCashDeposit(input: { date: string; amountUsd: number; note?: string; bankAccount?: string }): Promise<CashDepositRecord> {
   const { deposit } = await request<{ deposit: CashDepositRecord }>('/api/cash-deposits', {
     method: 'POST',
     body: JSON.stringify(input),
@@ -78,4 +80,8 @@ export async function createCashDeposit(input: { date: string; amountUsd: number
 
 export async function deleteCashDeposit(id: string): Promise<void> {
   await request(`/api/cash-deposits/${id}`, { method: 'DELETE' });
+}
+
+export async function updateCashDepositAccount(id: string, bankAccount: string): Promise<void> {
+  await request(`/api/cash-deposits/${id}`, { method: 'PATCH', body: JSON.stringify({ bankAccount }) });
 }

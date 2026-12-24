@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { getClosingReport, PosSalesReportApiError, type ClosingReport } from '@/lib/sales-report-client';
+import { getClosingReport, PosSalesReportApiError, saveClosingCarryForward, type ClosingReport } from '@/lib/sales-report-client';
 import { downloadCsv } from '@/lib/csv-export';
 import { useLanguage } from './language-context';
 
@@ -10,6 +10,11 @@ import { useLanguage } from './language-context';
 // POS のデータから毎月出力できるようにした。CSV (Excel) と 印刷/PDF の2形式で出力。
 // 列見出し・曜日・タイトル行は画面の表示言語に合わせる (2026-11-11 Tom 指示)。日本語のときは
 // 元の月報と同じ「英語 + 日本語」併記、その他の言語はその言語のみ。
+// 2026-12-25 追加 (税理士の確認への対応):
+// - 自動計算できない月の前月繰越を保存できる (次回から入力し直さなくてよい)。
+// - 納金の入金先口座の列を追加。
+// - 現金残高の起点の日は、実査で合わせた差額を不明金に含めて表示する (繰越 + Σ現金売上 − Σ納金 = 残高 が
+//   月報の上でも成り立つように。以前は残高だけを起点の額に置き換えていたため、段差の理由が表に出なかった)。
 
 const DOW_LOCALE: Record<string, string> = { ja: 'ja-JP', en: 'en-US', km: 'km-KH', zh: 'zh-CN', ko: 'ko-KR' };
 
@@ -30,6 +35,7 @@ type Row = {
   unknown: number;
   netCash: number;
   deposit: number;
+  depositTo: string;
   balance: number;
 };
 
@@ -39,6 +45,9 @@ export function ClosingReportSection({ month }: { month: string }) {
   const [error, setError] = useState<string | null>(null);
   const [carryDraft, setCarryDraft] = useState('0');
   const [note, setNote] = useState('');
+  const [carrySaving, setCarrySaving] = useState(false);
+  const [carrySaved, setCarrySaved] = useState(false);
+  const [carryError, setCarryError] = useState<string | null>(null);
 
   useEffect(() => {
     setReport(null);
@@ -47,6 +56,8 @@ export function ClosingReportSection({ month }: { month: string }) {
       .then((r) => {
         setReport(r);
         setCarryDraft((r.carryForward ?? 0).toFixed(2));
+        setCarrySaved(r.carryForwardSource === 'saved');
+        setCarryError(null);
       })
       .catch((err) => setError(err instanceof PosSalesReportApiError ? err.message : t('closingReport.loadError')));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -54,13 +65,22 @@ export function ClosingReportSection({ month }: { month: string }) {
 
   const carryForward = Number.isFinite(parseFloat(carryDraft)) ? parseFloat(carryDraft) : 0;
 
-  const rows: Row[] = useMemo(() => {
-    if (!report) return [];
+  const { rows, baselineAdjust } = useMemo((): { rows: Row[]; baselineAdjust: number | null } => {
+    if (!report) return { rows: [], baselineAdjust: null };
     const dowFmt = new Intl.DateTimeFormat(DOW_LOCALE[lang] ?? 'en-US', { weekday: 'short', timeZone: 'UTC' });
+    const r2 = (n: number) => Math.round(n * 100) / 100;
     let balance = carryForward;
-    return report.days.map((d) => {
-      balance = Math.round((balance + d.netCash - d.deposit) * 100) / 100;
-      if (report.baseline && d.date === report.baseline.asOfDate) balance = report.baseline.amountUsd;
+    let adjust: number | null = null;
+    const list = report.days.map((d) => {
+      let unknown = d.unknown;
+      let netCash = d.netCash;
+      balance = r2(balance + d.netCash - d.deposit);
+      if (report.baseline && d.date === report.baseline.asOfDate) {
+        adjust = r2(report.baseline.amountUsd - balance);
+        unknown = r2(unknown + adjust);
+        netCash = r2(netCash + adjust);
+        balance = report.baseline.amountUsd;
+      }
       return {
         date: d.date,
         dow: dowFmt.format(new Date(`${d.date}T00:00:00Z`)),
@@ -69,13 +89,28 @@ export function ClosingReportSection({ month }: { month: string }) {
         cash: d.cash,
         byMethod: d.byMethod,
         total: d.total,
-        unknown: d.unknown,
-        netCash: d.netCash,
+        unknown,
+        netCash,
         deposit: d.deposit,
+        depositTo: (d.depositAccounts ?? []).join(', '),
         balance,
       };
     });
+    return { rows: list, baselineAdjust: adjust };
   }, [report, carryForward, lang]);
+
+  async function saveCarry() {
+    setCarrySaving(true);
+    setCarryError(null);
+    try {
+      await saveClosingCarryForward(month, carryForward);
+      setCarrySaved(true);
+    } catch (err) {
+      setCarryError(err instanceof PosSalesReportApiError ? err.message : t('common.saveError'));
+    } finally {
+      setCarrySaving(false);
+    }
+  }
 
   if (error) {
     return (
@@ -96,6 +131,7 @@ export function ClosingReportSection({ month }: { month: string }) {
     t('closingReport.col.unknown'),
     t('closingReport.col.netCash'),
     t('closingReport.col.deposit'),
+    t('closingReport.col.depositTo'),
     t('closingReport.col.balance'),
   ];
   const sum = (f: (r: Row) => number) => Math.round(rows.reduce((s, r) => s + f(r), 0) * 100) / 100;
@@ -121,6 +157,7 @@ export function ClosingReportSection({ month }: { month: string }) {
       money(r.unknown),
       money(r.netCash, false),
       money(r.deposit),
+      r.depositTo,
       money(r.balance, false),
     ];
   }
@@ -136,6 +173,7 @@ export function ClosingReportSection({ month }: { month: string }) {
       money(totals.unknown, false),
       money(totals.netCash, false),
       money(totals.deposit, false),
+      '',
       money(endBalance, false),
     ];
   }
@@ -147,6 +185,19 @@ export function ClosingReportSection({ month }: { month: string }) {
     carry: money(carryForward, false),
   });
 
+  const autoNotes: string[] = [];
+  if (report?.baseline && baselineAdjust !== null && Math.abs(baselineAdjust) >= 0.005) {
+    autoNotes.push(
+      t('closingReport.baselineAdjustNote', {
+        date: report.baseline.asOfDate.slice(5).replace('-', '/'),
+        amount: money(baselineAdjust, false),
+        balance: money(report.baseline.amountUsd, false),
+      }),
+    );
+  }
+  if (rows.some((r) => r.depositTo.split(', ').includes('?'))) autoNotes.push(t('closingReport.unknownAccountNote'));
+  const allNotes = [...autoNotes, ...(note.trim() ? [`${t('closingReport.notePrefix')}: ${note.trim()}`] : [])];
+
   function exportCsv() {
     if (!report) return;
     const plain = (cells: string[]) => cells.map((c) => c.replace('$', ''));
@@ -157,7 +208,7 @@ export function ClosingReportSection({ month }: { month: string }) {
         headers,
         ...rows.map((r) => plain(rowCells(r))),
         plain(totalCells()),
-        ...(note.trim() ? [[`${t('closingReport.notePrefix')}: ${note.trim()}`]] : []),
+        ...allNotes.map((n) => [n]),
       ],
     );
   }
@@ -175,7 +226,7 @@ export function ClosingReportSection({ month }: { month: string }) {
 h1{font-size:12px;margin:0 0 6px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #bbb;padding:2px 4px;text-align:right;white-space:nowrap}
 th{background:#f3f3f3;font-size:8.5px;text-align:center;white-space:normal}td.l{text-align:left}tr.tot td{font-weight:bold;background:#fafafa}.note{margin-top:8px;font-size:10px;white-space:pre-wrap}</style>
 </head><body><h1>${esc(titleLine)}</h1><table><thead><tr>${th}</tr></thead><tbody>${body}${foot}</tbody></table>
-${note.trim() ? `<div class="note">${esc(t('closingReport.notePrefix'))}: ${esc(note.trim())}</div>` : ''}</body></html>`;
+${allNotes.map((n) => `<div class="note">${esc(n)}</div>`).join('')}</body></html>`;
     const w = window.open('', '_blank');
     if (!w) return;
     w.document.write(html);
@@ -214,12 +265,32 @@ ${note.trim() ? `<div class="note">${esc(t('closingReport.notePrefix'))}: ${esc(
             type="number"
             step="0.01"
             value={carryDraft}
-            onChange={(e) => setCarryDraft(e.target.value)}
+            onChange={(e) => {
+              setCarryDraft(e.target.value);
+              setCarrySaved(false);
+            }}
             className="h-9 w-32 rounded-lg border border-border px-2 text-right text-[13px]"
           />
         </label>
-        {report && report.carryForward === null && (
-          <div className="pb-2 text-[11px] text-muted-foreground">{t('closingReport.carryForwardManualHint')}</div>
+        {report && report.carryForwardSource !== 'auto' && (
+          <div className="flex items-center gap-2 pb-0.5">
+            <button
+              onClick={saveCarry}
+              disabled={carrySaving}
+              className="h-9 rounded-lg border border-border bg-card px-3 text-[12px] font-semibold disabled:opacity-50"
+            >
+              {carrySaving ? t('common.saving') : t('closingReport.saveCarryButton')}
+            </button>
+            <div className="text-[11px] text-muted-foreground">
+              {carryError ? (
+                <span className="text-destructive">{carryError}</span>
+              ) : carrySaved ? (
+                t('closingReport.carrySavedHint')
+              ) : (
+                t('closingReport.carryForwardManualHint')
+              )}
+            </div>
+          </div>
         )}
         <label className="min-w-[260px] flex-1 text-[12px]">
           <div className="mb-1 text-muted-foreground">{t('closingReport.noteLabel')}</div>
@@ -265,6 +336,13 @@ ${note.trim() ? `<div class="note">${esc(t('closingReport.notePrefix'))}: ${esc(
               </tr>
             </tbody>
           </table>
+        </div>
+      )}
+      {autoNotes.length > 0 && (
+        <div className="mt-2 flex flex-col gap-0.5 text-[11.5px] text-muted-foreground">
+          {autoNotes.map((n) => (
+            <div key={n}>{n}</div>
+          ))}
         </div>
       )}
     </div>

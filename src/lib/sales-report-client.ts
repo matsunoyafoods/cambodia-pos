@@ -159,6 +159,8 @@ export type ClosingReportDay = {
   unknown: number;
   netCash: number;
   deposit: number;
+  /** その日の納金の入金先口座 (2026-12-25 追加)。口座未記録の納金は '?'。 */
+  depositAccounts: string[];
 };
 
 export type ClosingReport = {
@@ -169,10 +171,16 @@ export type ClosingReport = {
   days: ClosingReportDay[];
   /** 前月繰越。現金残高の起点より前の月は null (画面で手入力)。 */
   carryForward: number | null;
+  /** auto = 起点から自動計算 / saved = 手入力して保存した値 / null = 未設定 */
+  carryForwardSource?: 'auto' | 'saved' | null;
   /** 月内に現金残高の起点がある場合のみ。その日の終わりで納金袋残高を起点の額に合わせ直す。 */
   baseline: { asOfDate: string; amountUsd: number } | null;
 };
 
 export function getClosingReport(month: string): Promise<ClosingReport> {
   return request(`/api/sales-report/closing-report?month=${encodeURIComponent(month)}`);
+}
+
+export function saveClosingCarryForward(month: string, carryForward: number | null): Promise<{ ok: true }> {
+  return request('/api/sales-report/closing-report', { method: 'PUT', body: JSON.stringify({ month, carryForward }) });
 }

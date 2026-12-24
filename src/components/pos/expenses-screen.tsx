@@ -23,7 +23,16 @@ import {
 } from '@/lib/expense-client';
 import { downloadCsv } from '@/lib/csv-export';
 import type { ExpenseCategory, ExpensePaidFrom, ExpensePaymentStatus, ExpenseRecord, ExpenseVendor } from '@/lib/pos-types';
-import { createCashDeposit, deleteCashDeposit, getCashBalance, listCashDeposits, PosCashApiError, type CashBalance, type CashDepositRecord } from '@/lib/cash-client';
+import {
+  createCashDeposit,
+  deleteCashDeposit,
+  getCashBalance,
+  listCashDeposits,
+  PosCashApiError,
+  updateCashDepositAccount,
+  type CashBalance,
+  type CashDepositRecord,
+} from '@/lib/cash-client';
 import { LanguageProvider, useLanguage, STAFF_LANGUAGE_STORAGE_KEY } from './language-context';
 import { localeForLang } from '@/lib/i18n/lang';
 
@@ -184,6 +193,21 @@ function CashBalanceCard({ refreshKey, onChanged }: { refreshKey: number; onChan
     load();
   }, [load, refreshKey]);
 
+  // 過去に使った入金先口座 (入力候補)。新しい順。
+  const knownAccounts = Array.from(new Set((deposits ?? []).map((d) => d.bankAccount?.trim()).filter((a): a is string => !!a)));
+  const missingAccountCount = (deposits ?? []).filter((d) => !d.bankAccount).length;
+
+  async function handleSetAccount(d: CashDepositRecord) {
+    const value = window.prompt(t('cash.setAccountPrompt', { date: d.date, amount: d.amountUsd.toFixed(2) }), d.bankAccount ?? knownAccounts[0] ?? '');
+    if (value === null || !value.trim()) return;
+    try {
+      await updateCashDepositAccount(d.id, value.trim());
+      load();
+    } catch (err) {
+      setError(err instanceof PosCashApiError ? err.message : t('common.saveError'));
+    }
+  }
+
   async function handleDeleteDeposit(id: string) {
     if (!confirm(t('cash.deleteDepositConfirm'))) return;
     try {
@@ -224,6 +248,7 @@ function CashBalanceCard({ refreshKey, onChanged }: { refreshKey: number; onChan
           </div>
 
           <CashDepositForm
+            knownAccounts={knownAccounts}
             onCreated={() => {
               load();
               onChanged();
@@ -233,6 +258,9 @@ function CashBalanceCard({ refreshKey, onChanged }: { refreshKey: number; onChan
           <button onClick={() => setShowHistory((v) => !v)} className="mt-3 text-[12px] font-semibold text-primary">
             {showHistory ? t('cash.hideHistory') : t('cash.showHistory', { count: deposits?.length ?? 0 })}
           </button>
+          {missingAccountCount > 0 && (
+            <div className="mt-1 text-[11.5px] text-amber-600">{t('cash.missingAccountWarning', { count: missingAccountCount })}</div>
+          )}
           {showHistory && (
             <div className="mt-2 flex flex-col gap-1.5">
               {(deposits ?? []).length === 0 && <div className="text-[12px] text-muted-foreground">{t('cash.noDepositsYet')}</div>}
@@ -241,13 +269,18 @@ function CashBalanceCard({ refreshKey, onChanged }: { refreshKey: number; onChan
                   <div>
                     <span className="font-semibold">${d.amountUsd.toFixed(2)}</span>
                     <span className="ml-2 text-muted-foreground">
-                      {d.date}
+                      {d.date} ・ {d.bankAccount ?? <span className="text-amber-600">{t('cash.accountNotSet')}</span>}
                       {d.note ? ` ・ ${d.note}` : ''} ・ {d.createdByName ?? '-'}
                     </span>
                   </div>
-                  <button onClick={() => handleDeleteDeposit(d.id)} className="text-[11px] font-semibold text-destructive">
-                    {t('common.delete')}
-                  </button>
+                  <div className="flex shrink-0 gap-3">
+                    <button onClick={() => handleSetAccount(d)} className="text-[11px] font-semibold text-primary">
+                      {d.bankAccount ? t('cash.changeAccount') : t('cash.setAccount')}
+                    </button>
+                    <button onClick={() => handleDeleteDeposit(d.id)} className="text-[11px] font-semibold text-destructive">
+                      {t('common.delete')}
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -258,17 +291,21 @@ function CashBalanceCard({ refreshKey, onChanged }: { refreshKey: number; onChan
   );
 }
 
-function CashDepositForm({ onCreated }: { onCreated: () => void }) {
+function CashDepositForm({ onCreated, knownAccounts }: { onCreated: () => void; knownAccounts: string[] }) {
   const { t } = useLanguage();
   const [date, setDate] = useState(todayIso());
   const [amount, setAmount] = useState('');
+  // 入金先口座 (2026-12-25 追加、必須)。税理士が「どこの通帳へ入れたか」を確認できるように。
+  // 口座番号ではなく「ABA (USD)」のような呼び名を入れる。過去に使った口座を候補に出す。
+  const [account, setAccount] = useState('');
+  const accountValue = account.trim() || knownAccounts[0] || '';
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
 
   const amountNum = Number(amount);
-  const canSubmit = date && amountNum > 0 && !submitting;
+  const canSubmit = date && amountNum > 0 && !!accountValue && !submitting;
 
   async function submit() {
     if (!canSubmit) return;
@@ -276,7 +313,7 @@ function CashDepositForm({ onCreated }: { onCreated: () => void }) {
     setError(null);
     setDone(false);
     try {
-      await createCashDeposit({ date, amountUsd: amountNum, note: note.trim() || undefined });
+      await createCashDeposit({ date, amountUsd: amountNum, note: note.trim() || undefined, bankAccount: accountValue });
       setAmount('');
       setNote('');
       setDone(true);
@@ -307,6 +344,21 @@ function CashDepositForm({ onCreated }: { onCreated: () => void }) {
             placeholder="0.00"
             className="h-9 w-28 rounded-lg border border-border px-2.5 text-[12.5px]"
           />
+        </label>
+        <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+          {t('cash.depositAccountLabel')}
+          <input
+            value={account}
+            onChange={(e) => setAccount(e.target.value)}
+            list="pos-deposit-accounts"
+            placeholder={knownAccounts[0] ?? t('cash.depositAccountPlaceholder')}
+            className="h-9 w-40 rounded-lg border border-border px-2.5 text-[12.5px]"
+          />
+          <datalist id="pos-deposit-accounts">
+            {knownAccounts.map((a) => (
+              <option key={a} value={a} />
+            ))}
+          </datalist>
         </label>
         <input
           value={note}

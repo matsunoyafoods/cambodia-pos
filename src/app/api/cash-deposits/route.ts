@@ -13,6 +13,7 @@ type Row = {
   date: string;
   amount_usd: number;
   note: string | null;
+  bank_account: string | null;
   created_by_name: string | null;
   created_at: string;
 };
@@ -23,12 +24,13 @@ function toApi(row: Row) {
     date: row.date,
     amountUsd: row.amount_usd,
     note: row.note,
+    bankAccount: row.bank_account,
     createdByName: row.created_by_name,
     createdAt: row.created_at,
   };
 }
 
-const selectCols = 'id, date, amount_usd, note, created_by_name, created_at';
+const selectCols = 'id, date, amount_usd, note, bank_account, created_by_name, created_at';
 
 // 一覧 (期間絞り込み可)。manager 以上のみ (経費レポートと同じ、店舗の資金状況が見える情報のため)。
 export const GET = withPosStaff('manager', async (_session, req) => {
@@ -51,6 +53,8 @@ const postSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, '日付は YYYY-MM-DD 形式で入力してください'),
   amountUsd: z.number().positive(),
   note: z.string().trim().max(500).optional(),
+  // 入金先の口座の呼び名 (2026-12-25 追加、税理士の確認用)。画面では必須、API では旧クライアント互換のため任意。
+  bankAccount: z.string().trim().max(100).optional(),
 });
 
 // 新規登録。staff 以上 (銀行に入金しに行った本人がその場で記録できるように、経費記録と同じ方針)。
@@ -71,6 +75,7 @@ export const POST = withPosStaff('part_time', async (session, req) => {
       date: d.date,
       amount_usd: d.amountUsd,
       note: d.note || null,
+      bank_account: d.bankAccount || null,
       created_by_name: session.displayName,
     })
     .select(selectCols)
