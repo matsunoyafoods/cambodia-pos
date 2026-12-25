@@ -119,6 +119,14 @@ export function updateOrderPaymentMethod(orderId: string, method: string): Promi
   });
 }
 
+// 会計済み注文の割引の修正 (2026-12-25 追加)。percent か amountUsd のどちらか一方。
+export function updateOrderDiscount(
+  orderId: string,
+  input: { percent: number } | { amountUsd: number },
+): Promise<{ ok: true; orderDiscount: number; total: number; previousTotal: number }> {
+  return request(`/api/orders/${encodeURIComponent(orderId)}/discount`, { method: 'PATCH', body: JSON.stringify(input) });
+}
+
 // 会計取消 (2026-09-20 追加)。Tom「会計を間違えて後から訂正する」への対応。
 
 export function voidOrder(orderId: string, reason?: string): Promise<{ ok: true }> {

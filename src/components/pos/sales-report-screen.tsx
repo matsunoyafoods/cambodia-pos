@@ -9,6 +9,7 @@ import {
   getVoidHistory,
   voidOrder,
   updateOrderPaymentMethod,
+  updateOrderDiscount,
   PosSalesReportApiError,
   type DailySales,
   type TableSalesReport,
@@ -97,6 +98,8 @@ function SalesReportPanel() {
   const [voidTarget, setVoidTarget] = useState<string | null>(null);
   // 決済方法の遡及修正 (2026-10-17 追加)。修正対象の orderId を保持している間だけモーダルを表示する。
   const [paymentMethodEditTarget, setPaymentMethodEditTarget] = useState<string | null>(null);
+  // 会計済みの割引の修正 (2026-12-25 追加)。
+  const [discountEditTarget, setDiscountEditTarget] = useState<string | null>(null);
 
   const reload = useCallback(() => {
     let cancelled = false;
@@ -344,7 +347,19 @@ function SalesReportPanel() {
                     <tr key={r.orderId} className="border-t border-border">
                       <td className="px-3 py-2">{r.date}</td>
                       <td className="px-3 py-2">{r.tableCode}</td>
-                      <td className="px-3 py-2 text-right">${r.total.toFixed(2)}</td>
+                      <td className="px-3 py-2 text-right">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <span>${r.total.toFixed(2)}</span>
+                          {r.paymentMethodEditable && (
+                            <button
+                              onClick={() => setDiscountEditTarget(r.orderId)}
+                              className="h-6 rounded-md border border-border px-1.5 text-[11px] font-semibold text-muted-foreground hover:bg-secondary"
+                            >
+                              {t('salesReport.discountEditButton')}
+                            </button>
+                          )}
+                        </div>
+                      </td>
                       <td className="px-3 py-2">{r.ethnicity.length > 0 ? r.ethnicity.map((e) => `${e.label}${e.count}`).join(' / ') : t('salesReport.notRecorded')}</td>
                       <td className="px-3 py-2 text-right">{r.partySize}</td>
                       <td className="px-3 py-2 text-right">{r.unitPrice != null ? `$${r.unitPrice.toFixed(2)}` : '-'}</td>
@@ -415,6 +430,14 @@ function SalesReportPanel() {
       )}
 
       {voidTarget && <VoidOrderModal orderId={voidTarget} onClose={() => setVoidTarget(null)} onVoided={reload} />}
+      {discountEditTarget && (
+        <DiscountEditModal
+          orderId={discountEditTarget}
+          currentTotal={tables?.rows.find((r) => r.orderId === discountEditTarget)?.total ?? 0}
+          onClose={() => setDiscountEditTarget(null)}
+          onSaved={reload}
+        />
+      )}
       {paymentMethodEditTarget && (
         <PaymentMethodEditModal
           orderId={paymentMethodEditTarget}
@@ -567,6 +590,90 @@ function PaymentMethodEditModal({
             className="h-9 rounded-lg bg-primary px-3.5 text-[13px] font-bold text-primary-foreground disabled:opacity-60"
           >
             {submitting ? t('salesReport.paymentMethodSaving') : t('salesReport.paymentMethodSaveButton')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// 会計済み注文の割引の修正モーダル (2026-12-25 追加)。Tom「10%OFFだったのに割引し忘れた会計を訂正して」。
+// ％引き / ＄引きを選んで入力する。支払いが1回の会計のみ (/api/orders/[id]/discount 参照)。
+// 0 を入れると割引なしに戻る。
+function DiscountEditModal({
+  orderId,
+  currentTotal,
+  onClose,
+  onSaved,
+}: {
+  orderId: string;
+  currentTotal: number;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const { t } = useLanguage();
+  const [type, setType] = useState<'percent' | 'amount'>('percent');
+  const [value, setValue] = useState('10');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const num = Number(value);
+  const valid = value.trim() !== '' && Number.isFinite(num) && num >= 0 && (type === 'amount' || num <= 100);
+
+  async function handleSave() {
+    if (!valid) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      await updateOrderDiscount(orderId, type === 'percent' ? { percent: num } : { amountUsd: num });
+      onSaved();
+      onClose();
+    } catch (err) {
+      setError(err instanceof PosSalesReportApiError ? err.message : t('common.saveError'));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
+      <div className="w-full max-w-[380px] rounded-xl bg-card p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
+        <div className="mb-2 text-[15px] font-bold">{t('salesReport.discountEditTitle')}</div>
+        <p className="mb-4 text-[12.5px] leading-relaxed text-muted-foreground">
+          {t('salesReport.discountEditBody', { total: currentTotal.toFixed(2) })}
+        </p>
+        <div className="mb-3 flex gap-2">
+          {(['percent', 'amount'] as const).map((k) => (
+            <button
+              key={k}
+              onClick={() => setType(k)}
+              className={
+                'h-9 flex-1 rounded-lg border-2 text-[13px] font-semibold ' +
+                (type === k ? 'border-primary bg-primary/5 text-primary' : 'border-border text-foreground')
+              }
+            >
+              {k === 'percent' ? t('salesReport.discountTypePercent') : t('salesReport.discountTypeAmount')}
+            </button>
+          ))}
+        </div>
+        <input
+          type="number"
+          min="0"
+          step={type === 'percent' ? '1' : '0.01'}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          className="mb-4 h-10 w-full rounded-lg border border-border px-3 text-right text-[14px]"
+        />
+        {error && <div className="mb-3 text-[12.5px] text-destructive">{error}</div>}
+        <div className="flex justify-end gap-2.5">
+          <button onClick={onClose} disabled={submitting} className="h-9 rounded-lg border border-border px-3.5 text-[13px] font-semibold disabled:opacity-60">
+            {t('common.cancel')}
+          </button>
+          <button
+            onClick={handleSave}
+            disabled={submitting || !valid}
+            className="h-9 rounded-lg bg-primary px-3.5 text-[13px] font-bold text-primary-foreground disabled:opacity-60"
+          >
+            {submitting ? t('common.saving') : t('salesReport.discountSaveButton')}
           </button>
         </div>
       </div>
